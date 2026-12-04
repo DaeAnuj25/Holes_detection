@@ -1,4 +1,17 @@
-"""ROS 2 image-to-pothole-detections node with an embedded local dashboard."""
+"""ROS 2 RGB + Depth pothole detection node with embedded local dashboard.
+
+Features:
+  * Synchronized RGB + Depth (32FC1 meters / 16UC1 mm) input using
+    message_filters.ApproximateTimeSynchronizer, throttled to max 5 FPS.
+  * Grayscale-first inference (RGB -> mono8 replicated to 3 channels -> YOLO).
+  * Front/outer rim depth sampling + center depression verification.
+  * ROS 2 tf2 transform lookup (base_link -> camera_optical_frame) with
+    configurable static mount transform fallback for accurate rover distance
+    and 3D (x, y, z) coordinates.
+  * Graceful RGB-only fallback (null distances) when no depth topic is active
+    (e.g., when testing with test_image_publisher).
+  * Live local web dashboard with runtime RGB, Depth, and Output topic routing.
+"""
 import json
 import os
 import queue
@@ -15,25 +28,50 @@ import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
+from message_filters import ApproximateTimeSynchronizer, Subscriber as MFSubscriber
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import Image
+from rclpy.time import Time
+from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
+import tf2_ros
 
-from .distance import DistanceEstimator
+from .distance import (
+    CameraIntrinsics,
+    DistanceEstimator,
+    RigidTransform,
+    normalize_depth_image,
+)
+
+
+TOPIC_REGEX = re.compile(r'/[A-Za-z_][A-Za-z0-9_]*(/[A-Za-z_][A-Za-z0-9_]*)*')
 
 
 class DashboardState:
-    """Small thread-safe snapshot shared between ROS callbacks and HTTP UI."""
+    """Thread-safe telemetry snapshot shared between ROS callbacks and HTTP UI."""
+
     def __init__(self):
         self.lock = threading.Lock()
         self.started = time.monotonic()
         self.data = {
-            'running': True, 'input_topic': '', 'output_topic': '',
-            'model': '', 'fps_limit': 5.0, 'processed_frames': 0,
-            'skipped_frames': 0, 'last_inference_ms': None,
-            'last_error': None, 'detections': [], 'last_result': None,
-            'topics': [], 'preview': None,
+            'running': True,
+            'input_topic': '',
+            'depth_topic': '',
+            'camera_info_topic': '',
+            'output_topic': '',
+            'depth_active': False,
+            'tf_source': 'none',
+            'base_frame': 'base_link',
+            'model': '',
+            'fps_limit': 5.0,
+            'processed_frames': 0,
+            'skipped_frames': 0,
+            'last_inference_ms': None,
+            'last_error': None,
+            'detections': [],
+            'last_result': None,
+            'topics': [],
+            'preview': None,
         }
 
     def update(self, **values):
@@ -51,7 +89,9 @@ class DashboardState:
                 result['system_load_1m'] = None
             try:
                 pages = int(Path('/proc/self/statm').read_text().split()[1])
-                result['process_rss_mb'] = round(pages * os.sysconf('SC_PAGE_SIZE') / 1048576, 1)
+                result['process_rss_mb'] = round(
+                    pages * os.sysconf('SC_PAGE_SIZE') / 1048576, 1
+                )
             except (OSError, ValueError, IndexError):
                 result['process_rss_mb'] = None
             return result
@@ -81,11 +121,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == '/':
             try:
-                self._send(200, Path(self.html_path).read_bytes(), 'text/html; charset=utf-8')
+                self._send(
+                    200,
+                    Path(self.html_path).read_bytes(),
+                    'text/html; charset=utf-8',
+                )
             except OSError:
                 self._send(500, b'Dashboard web files are missing.', 'text/plain')
         elif path == '/api/status':
-            self._send(200, json.dumps(self.state.snapshot()).encode(), 'application/json')
+            self._send(
+                200,
+                json.dumps(self.state.snapshot()).encode(),
+                'application/json',
+            )
         elif path == '/api/preview.jpg':
             image = self.state.preview()
             if image:
@@ -104,14 +152,35 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if size > 8192 or size <= 0:
                 raise ValueError('Request body must be between 1 and 8192 bytes')
             body = json.loads(self.rfile.read(size))
-            if not isinstance(body, dict) or not isinstance(body.get('input_topic'), str) or not isinstance(body.get('output_topic'), str):
+            if (
+                not isinstance(body, dict)
+                or not isinstance(body.get('input_topic'), str)
+                or not isinstance(body.get('output_topic'), str)
+            ):
                 raise ValueError('Provide input_topic and output_topic as strings')
+
             input_topic = body['input_topic'].strip()
             output_topic = body['output_topic'].strip()
-            topic_pattern = r'/[A-Za-z_][A-Za-z0-9_]*(/[A-Za-z_][A-Za-z0-9_]*)*'
-            if not re.fullmatch(topic_pattern, input_topic) or not re.fullmatch(topic_pattern, output_topic):
+            depth_topic_raw = body.get('depth_topic', None)
+            if depth_topic_raw is not None and not isinstance(depth_topic_raw, str):
+                raise ValueError('depth_topic must be a string (or empty for RGB-only)')
+            depth_topic = None if depth_topic_raw is None else depth_topic_raw.strip()
+
+            if not TOPIC_REGEX.fullmatch(input_topic) or not TOPIC_REGEX.fullmatch(output_topic):
                 raise ValueError('Use valid absolute ROS topic names, e.g. /camera/image_raw')
-            self.config_queue.put({'input_topic': input_topic, 'output_topic': output_topic})
+            if depth_topic is not None and depth_topic != '' and not TOPIC_REGEX.fullmatch(depth_topic):
+                raise ValueError(
+                    'Depth topic must be empty (RGB-only) or a valid absolute ROS topic, '
+                    'e.g. /camera/depth/image_raw'
+                )
+
+            update = {
+                'input_topic': input_topic,
+                'output_topic': output_topic,
+            }
+            if depth_topic is not None:
+                update['depth_topic'] = depth_topic
+            self.config_queue.put(update)
             self._send(202, json.dumps({'accepted': True}).encode(), 'application/json')
         except (ValueError, json.JSONDecodeError) as exc:
             self._send(400, json.dumps({'error': str(exc)}).encode(), 'application/json')
@@ -120,6 +189,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 class PotholeDetector(Node):
     def __init__(self):
         super().__init__('pothole_detector')
+        # Existing parameters (backward compatible)
         self.declare_parameter('image_topic', '/camera/image_raw')
         self.declare_parameter('detections_topic', '/pothole/detections')
         self.declare_parameter('model_path', '')
@@ -127,25 +197,81 @@ class PotholeDetector(Node):
         self.declare_parameter('dashboard_host', '127.0.0.1')
         self.declare_parameter('dashboard_port', 8080)
 
+        # RGB + Depth fusion parameters
+        self.declare_parameter('depth_topic', '/camera/depth/image_raw')
+        self.declare_parameter('camera_info_topic', '/camera/camera_info')
+        self.declare_parameter('sync_slop_s', 0.15)
+        self.declare_parameter('depth_timeout_s', 1.5)
+        self.declare_parameter('min_depth_m', 0.15)
+        self.declare_parameter('max_depth_m', 25.0)
+        self.declare_parameter('min_depression_m', 0.03)
+        self.declare_parameter('camera_hfov_rad', 1.2217)
+
+        # TF2 & configurable static fallback transform (base_link -> camera_link)
+        self.declare_parameter('base_frame', 'base_link')
+        self.declare_parameter('camera_frame', 'camera_link')
+        self.declare_parameter('camera_optical_frame', 'camera_optical_frame')
+        self.declare_parameter('camera_mount_x', 0.32)
+        self.declare_parameter('camera_mount_y', 0.0)
+        self.declare_parameter('camera_mount_z', 0.44)
+        self.declare_parameter('camera_mount_roll', 0.0)
+        self.declare_parameter('camera_mount_pitch', 0.32)
+        self.declare_parameter('camera_mount_yaw', 0.0)
+
         self.state = DashboardState()
         self.config_queue = queue.Queue()
         self.bridge = CvBridge()
-        self.estimator = DistanceEstimator()
+        self.estimator = DistanceEstimator(
+            min_depth_m=float(self.get_parameter('min_depth_m').value),
+            max_depth_m=float(self.get_parameter('max_depth_m').value),
+            min_depression_m=float(self.get_parameter('min_depression_m').value),
+        )
+
+        self.tf_buffer = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+
         self.last_inference_time = 0.0
+        self._last_depth_mono = 0.0
+        self.camera_intrinsics = None
         self.model = self._load_model()
         self.model_path = self._model_path()
+
         self.publisher = None
-        self.subscription = None
+        self.rgb_sub = None
+        self.depth_sub = None
+        self.sync = None
+        self.camera_info_sub = None
+        self.input_topic = ''
+        self.depth_topic = ''
+        self.output_topic = ''
+        self.camera_info_topic = str(self.get_parameter('camera_info_topic').value).strip()
+
+        if self.camera_info_topic:
+            self.camera_info_sub = self.create_subscription(
+                CameraInfo,
+                self.camera_info_topic,
+                self._camera_info_callback,
+                qos_profile_sensor_data,
+            )
+
         self._set_topics(
-            self.get_parameter('image_topic').value,
-            self.get_parameter('detections_topic').value,
+            str(self.get_parameter('image_topic').value).strip(),
+            str(self.get_parameter('depth_topic').value).strip(),
+            str(self.get_parameter('detections_topic').value).strip(),
         )
-        self.state.update(model=self.model_path, fps_limit=5.0)
+        self.state.update(
+            model=self.model_path,
+            fps_limit=5.0,
+            camera_info_topic=self.camera_info_topic,
+            base_frame=str(self.get_parameter('base_frame').value),
+        )
         self.config_timer = self.create_timer(0.25, self._apply_pending_config)
         self.topics_timer = self.create_timer(1.0, self._refresh_topic_list)
         self._start_dashboard()
-        self.get_logger().info('Pothole detector ready. Input=%s Output=%s' % (
-            self.input_topic, self.output_topic))
+        self.get_logger().info(
+            'Pothole detector ready. RGB=%s Depth=%s Output=%s'
+            % (self.input_topic, self.depth_topic or '(disabled)', self.output_topic)
+        )
 
     def _model_path(self):
         configured = self.get_parameter('model_path').value
@@ -167,19 +293,61 @@ class PotholeDetector(Node):
         self.get_logger().info('Loading model: %s' % path)
         return YOLO(path)
 
-    def _set_topics(self, input_topic, output_topic):
-        if self.subscription is not None:
-            self.destroy_subscription(self.subscription)
+    def _destroy_mf_subscriber(self, mf_sub):
+        if mf_sub is None:
+            return
+        inner = getattr(mf_sub, 'sub', None)
+        if inner is not None:
+            try:
+                self.destroy_subscription(inner)
+            except Exception:
+                pass
+
+    def _set_topics(self, input_topic, depth_topic, output_topic):
+        self._destroy_mf_subscriber(self.rgb_sub)
+        self._destroy_mf_subscriber(self.depth_sub)
+        self.rgb_sub = None
+        self.depth_sub = None
+        self.sync = None
+        self._last_depth_mono = 0.0
+
         if self.publisher is not None:
             self.destroy_publisher(self.publisher)
-        self.input_topic, self.output_topic = input_topic, output_topic
+
+        self.input_topic = input_topic
+        self.depth_topic = depth_topic
+        self.output_topic = output_topic
         self.publisher = self.create_publisher(String, output_topic, 10)
-        self.subscription = self.create_subscription(
-            Image, input_topic, self._image_callback, qos_profile_sensor_data)
-        self.state.update(input_topic=input_topic, output_topic=output_topic,
-                          last_error=None)
-        self.get_logger().info('Topics set: Image %s -> JSON String %s' %
-                               (input_topic, output_topic))
+
+        self.rgb_sub = MFSubscriber(
+            self, Image, input_topic, qos_profile=qos_profile_sensor_data
+        )
+        self.rgb_sub.registerCallback(self._rgb_fallback_callback)
+
+        if depth_topic:
+            self.depth_sub = MFSubscriber(
+                self, Image, depth_topic, qos_profile=qos_profile_sensor_data
+            )
+            self.depth_sub.registerCallback(self._on_depth_heartbeat)
+            slop = float(self.get_parameter('sync_slop_s').value)
+            self.sync = ApproximateTimeSynchronizer(
+                [self.rgb_sub, self.depth_sub],
+                queue_size=10,
+                slop=slop,
+            )
+            self.sync.registerCallback(self._synced_callback)
+
+        self.state.update(
+            input_topic=input_topic,
+            depth_topic=depth_topic,
+            output_topic=output_topic,
+            depth_active=False,
+            last_error=None,
+        )
+        self.get_logger().info(
+            'Topics set: RGB=%s Depth=%s -> JSON String %s'
+            % (input_topic, depth_topic or '(RGB-only)', output_topic)
+        )
 
     def _apply_pending_config(self):
         latest = None
@@ -188,54 +356,179 @@ class PotholeDetector(Node):
                 latest = self.config_queue.get_nowait()
             except queue.Empty:
                 break
-        if latest and (latest['input_topic'] != self.input_topic or
-                       latest['output_topic'] != self.output_topic):
-            self._set_topics(latest['input_topic'], latest['output_topic'])
+        if not latest:
+            return
+        new_input = latest.get('input_topic', self.input_topic)
+        new_depth = latest.get('depth_topic', self.depth_topic)
+        new_output = latest.get('output_topic', self.output_topic)
+        if (
+            new_input != self.input_topic
+            or new_depth != self.depth_topic
+            or new_output != self.output_topic
+        ):
+            self._set_topics(new_input, new_depth, new_output)
 
     def _refresh_topic_list(self):
-        topics = sorted(name for name, types in self.get_topic_names_and_types()
-                        if 'sensor_msgs/msg/Image' in types)
+        topics = sorted(
+            name
+            for name, types in self.get_topic_names_and_types()
+            if 'sensor_msgs/msg/Image' in types
+        )
         self.state.update(topics=topics)
 
-    def _image_callback(self, msg):
+    def _camera_info_callback(self, msg: CameraInfo):
+        try:
+            self.camera_intrinsics = CameraIntrinsics.from_k_matrix(
+                msg.k, msg.width, msg.height
+            )
+        except Exception as exc:
+            self.get_logger().warning('Ignoring invalid CameraInfo: %s' % exc)
+
+    def _on_depth_heartbeat(self, _depth_msg: Image):
+        self._last_depth_mono = time.monotonic()
+
+    def _rgb_fallback_callback(self, rgb_msg: Image):
+        # If a depth topic is configured and receiving frames recently, let the
+        # ApproximateTimeSynchronizer drive fused RGB+Depth inference instead.
+        if self.depth_topic:
+            timeout = float(self.get_parameter('depth_timeout_s').value)
+            if (time.monotonic() - self._last_depth_mono) <= timeout:
+                return
+        self._process_frame(rgb_msg, depth_msg=None)
+
+    def _synced_callback(self, rgb_msg: Image, depth_msg: Image):
+        self._last_depth_mono = time.monotonic()
+        self._process_frame(rgb_msg, depth_msg=depth_msg)
+
+    def _resolve_base_to_optical_tf(self, frame_id: str):
+        """Resolve rigid transform from optical frame -> base_link via tf2 or static params."""
+        base_frame = str(self.get_parameter('base_frame').value)
+        optical_default = str(self.get_parameter('camera_optical_frame').value)
+
+        candidate_frames = []
+        if frame_id:
+            candidate_frames.append(frame_id)
+        if optical_default and optical_default not in candidate_frames:
+            candidate_frames.append(optical_default)
+
+        for src_frame in candidate_frames:
+            try:
+                tf_msg = self.tf_buffer.lookup_transform(
+                    base_frame, src_frame, Time()
+                )
+                t = tf_msg.transform.translation
+                q = tf_msg.transform.rotation
+                return (
+                    RigidTransform.from_translation_quaternion(
+                        t.x, t.y, t.z, q.x, q.y, q.z, q.w
+                    ),
+                    'tf2',
+                )
+            except Exception:
+                continue
+
+        # Fallback to configurable static mount transform:
+        # base_link -> camera_link -> camera_optical_frame
+        mount_tf = RigidTransform.from_xyz_rpy(
+            float(self.get_parameter('camera_mount_x').value),
+            float(self.get_parameter('camera_mount_y').value),
+            float(self.get_parameter('camera_mount_z').value),
+            float(self.get_parameter('camera_mount_roll').value),
+            float(self.get_parameter('camera_mount_pitch').value),
+            float(self.get_parameter('camera_mount_yaw').value),
+        )
+        base_to_optical = mount_tf.compose(RigidTransform.camera_link_to_optical())
+        return base_to_optical, 'static_params'
+
+    def _process_frame(self, rgb_msg: Image, depth_msg=None):
         now = time.monotonic()
         if now - self.last_inference_time < 0.2:
-            data = self.state.snapshot()
-            self.state.update(skipped_frames=data['skipped_frames'] + 1)
+            with self.state.lock:
+                self.state.data['skipped_frames'] += 1
             return
         self.last_inference_time = now
         started = time.perf_counter()
         try:
-            # Decode/convert directly to mono8 before inference. Replicating the
-            # grayscale plane makes a 3-channel tensor accepted by YOLO models.
-            gray = self.bridge.imgmsg_to_cv2(msg, desired_encoding='mono8')
+            # Always convert RGB input to mono8 grayscale before running YOLO.
+            gray = self.bridge.imgmsg_to_cv2(rgb_msg, desired_encoding='mono8')
             if gray.ndim != 2:
                 gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
             model_input = np.repeat(gray[:, :, None], 3, axis=2)
+
+            depth_array = None
+            depth_active = False
+            base_to_optical = None
+            tf_source = 'none'
+            intrinsics = self.camera_intrinsics
+
+            if depth_msg is not None:
+                raw_depth = self.bridge.imgmsg_to_cv2(
+                    depth_msg, desired_encoding='passthrough'
+                )
+                depth_array = normalize_depth_image(raw_depth, depth_msg.encoding)
+                depth_active = True
+                if intrinsics is None:
+                    hfov = float(self.get_parameter('camera_hfov_rad').value)
+                    intrinsics = CameraIntrinsics.from_hfov(
+                        depth_array.shape[1], depth_array.shape[0], hfov
+                    )
+                frame_hint = depth_msg.header.frame_id or rgb_msg.header.frame_id
+                base_to_optical, tf_source = self._resolve_base_to_optical_tf(frame_hint)
+
             confidence = float(self.get_parameter('confidence_threshold').value)
-            results = self.model.predict(source=model_input, conf=confidence,
-                                         verbose=False)
+            results = self.model.predict(
+                source=model_input, conf=confidence, verbose=False
+            )
             result = results[0]
-            detections = self._parse_detections(result, gray.shape)
+            detections = self._parse_detections(
+                result,
+                gray.shape,
+                depth_array=depth_array,
+                intrinsics=intrinsics,
+                base_to_optical=base_to_optical,
+                tf_source=tf_source,
+            )
             elapsed_ms = (time.perf_counter() - started) * 1000.0
+            base_frame = str(self.get_parameter('base_frame').value)
+            if depth_active:
+                note = (
+                    'RGB+Depth fusion active (%s, frame %s).'
+                    % (tf_source, base_frame)
+                )
+            else:
+                note = (
+                    'RGB-only fallback: no active depth topic; distances are null.'
+                )
+
             payload = {
                 'stamp': datetime.now(timezone.utc).isoformat(),
-                'frame_id': msg.header.frame_id,
-                'image': {'width': int(gray.shape[1]), 'height': int(gray.shape[0]),
-                          'encoding_used_for_inference': 'grayscale replicated to 3 channels'},
+                'frame_id': rgb_msg.header.frame_id,
+                'base_frame': base_frame,
+                'depth_active': depth_active,
+                'depth_topic': self.depth_topic if depth_active else '',
+                'tf_source': tf_source,
+                'image': {
+                    'width': int(gray.shape[1]),
+                    'height': int(gray.shape[0]),
+                    'encoding_used_for_inference': 'grayscale replicated to 3 channels',
+                },
                 'processing_ms': round(elapsed_ms, 2),
-                'distance_note': 'Distances are uncalibrated placeholders (null).',
+                'distance_note': note,
                 'detections': detections,
             }
             out = String()
             out.data = json.dumps(payload, separators=(',', ':'))
             self.publisher.publish(out)
+
             preview = self._make_preview(gray, detections)
             ok, encoded = cv2.imencode('.jpg', preview, [cv2.IMWRITE_JPEG_QUALITY, 82])
             with self.state.lock:
                 self.state.data.update(
                     processed_frames=self.state.data['processed_frames'] + 1,
-                    last_inference_ms=round(elapsed_ms, 2), detections=detections,
+                    last_inference_ms=round(elapsed_ms, 2),
+                    depth_active=depth_active,
+                    tf_source=tf_source,
+                    detections=detections,
                     last_result=payload,
                     preview=encoded.tobytes() if ok else None,
                     last_error=None,
@@ -244,7 +537,15 @@ class PotholeDetector(Node):
             self.state.update(last_error=str(exc))
             self.get_logger().error('Frame processing failed: %s' % exc)
 
-    def _parse_detections(self, result, image_shape):
+    def _parse_detections(
+        self,
+        result,
+        image_shape,
+        depth_array=None,
+        intrinsics=None,
+        base_to_optical=None,
+        tf_source='none',
+    ):
         detections = []
         boxes = getattr(result, 'boxes', None)
         if boxes is None:
@@ -254,14 +555,41 @@ class PotholeDetector(Node):
             class_id = int(boxes.cls[i].item())
             score = float(boxes.conf[i].item())
             bbox = [round(float(value), 2) for value in coords]
-            estimate = self.estimator.estimate(bbox, image_shape)
+            if depth_array is not None:
+                estimate = self.estimator.estimate_from_depth(
+                    bbox,
+                    image_shape,
+                    depth_array,
+                    intrinsics=intrinsics,
+                    base_to_optical=base_to_optical,
+                    tf_source=tf_source,
+                )
+            else:
+                estimate = self.estimator.estimate(bbox, image_shape)
+
             detections.append({
                 'class_id': class_id,
-                'class_name': str(names.get(class_id, class_id)) if hasattr(names, 'get') else str(class_id),
+                'class_name': (
+                    str(names.get(class_id, class_id))
+                    if hasattr(names, 'get')
+                    else str(class_id)
+                ),
                 'confidence': round(score, 4),
                 'bbox_xyxy_px': bbox,
-                'center_px': [round((bbox[0] + bbox[2]) / 2, 2),
-                              round((bbox[1] + bbox[3]) / 2, 2)],
+                'center_px': [
+                    round((bbox[0] + bbox[2]) / 2, 2),
+                    round((bbox[1] + bbox[3]) / 2, 2),
+                ],
+                'distance_camera_m': estimate.camera_m,
+                'distance_rover_m': estimate.rover_m,
+                'position_camera_m': estimate.position_camera_m,
+                'position_rover_m': estimate.position_rover_m,
+                'estimated_radius_m': estimate.estimated_radius_m,
+                'hole_verification': (
+                    estimate.hole_verification.as_dict()
+                    if estimate.hole_verification is not None
+                    else None
+                ),
                 'distance': estimate.as_dict(),
             })
         return detections
@@ -271,10 +599,40 @@ class PotholeDetector(Node):
         view = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
         for detection in detections:
             x1, y1, x2, y2 = map(int, detection['bbox_xyxy_px'])
-            cv2.rectangle(view, (x1, y1), (x2, y2), (40, 220, 120), 2)
-            label = '%s %.0f%%' % (detection['class_name'], detection['confidence'] * 100)
-            cv2.putText(view, label, (x1, max(18, y1 - 6)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (40, 220, 120), 2)
+            ver = detection.get('hole_verification') or {}
+            is_dep = ver.get('is_depression')
+            if is_dep is True:
+                color = (60, 230, 140)  # verified depression: green
+            elif is_dep is False:
+                color = (70, 190, 255)  # flat/unverified: amber
+            else:
+                color = (40, 220, 120)
+
+            cv2.rectangle(view, (x1, y1), (x2, y2), color, 2)
+            label = '%s %.0f%%' % (
+                detection['class_name'],
+                detection['confidence'] * 100,
+            )
+            cam_d = detection.get('distance_camera_m')
+            rov_d = detection.get('distance_rover_m')
+            if rov_d is not None:
+                label += ' | rov %.2fm' % rov_d
+            elif cam_d is not None:
+                label += ' | cam %.2fm' % cam_d
+            if is_dep is True:
+                label += ' [HOLE]'
+            elif is_dep is False:
+                label += ' [FLAT]'
+
+            cv2.putText(
+                view,
+                label,
+                (x1, max(18, y1 - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.50,
+                color,
+                2,
+            )
         return view
 
     def _start_dashboard(self):
@@ -289,8 +647,11 @@ class PotholeDetector(Node):
         host = str(self.get_parameter('dashboard_host').value)
         port = int(self.get_parameter('dashboard_port').value)
         self.http_server = ThreadingHTTPServer((host, port), handler)
-        self.http_thread = threading.Thread(target=self.http_server.serve_forever,
-                                            name='pothole-dashboard', daemon=True)
+        self.http_thread = threading.Thread(
+            target=self.http_server.serve_forever,
+            name='pothole-dashboard',
+            daemon=True,
+        )
         self.http_thread.start()
         self.get_logger().info('Dashboard: http://%s:%d' % (host, port))
 
