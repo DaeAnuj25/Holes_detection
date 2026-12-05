@@ -1,7 +1,0 @@
-newmtl terrain_mat
-Ka 0.25 0.25 0.25
-Kd 0.90 0.90 0.90
-Ks 0.05 0.05 0.05
-Ns 8.0
-d 1.0
-map_Kd terrain_albedo.png
