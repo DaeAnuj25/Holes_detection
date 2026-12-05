@@ -19,7 +19,7 @@ def generate_launch_description():
         DeclareLaunchArgument('depth_timeout_s', default_value='1.5'),
         DeclareLaunchArgument('min_depression_m', default_value='0.03'),
         DeclareLaunchArgument('enable_depth_geometry_detector', default_value='true'),
-        DeclareLaunchArgument('depth_hole_min_drop_m', default_value='0.06'),
+        DeclareLaunchArgument('depth_hole_min_drop_m', default_value='0.12'),
         DeclareLaunchArgument('depth_hole_min_radius_m', default_value='0.15'),
         DeclareLaunchArgument('depth_hole_max_radius_m', default_value='2.5'),
         DeclareLaunchArgument('depth_hole_min_range_m', default_value='0.5'),

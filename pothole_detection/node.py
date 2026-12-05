@@ -216,7 +216,7 @@ class PotholeDetector(Node):
 
         # Parallel 3D Depth Crater Detector parameters
         self.declare_parameter('enable_depth_geometry_detector', True)
-        self.declare_parameter('depth_hole_min_drop_m', 0.06)
+        self.declare_parameter('depth_hole_min_drop_m', 0.12)
         self.declare_parameter('depth_hole_min_radius_m', 0.15)
         self.declare_parameter('depth_hole_max_radius_m', 2.5)
         self.declare_parameter('depth_hole_min_range_m', 0.5)
