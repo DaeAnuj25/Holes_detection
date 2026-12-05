@@ -3,8 +3,12 @@
 Features:
   * Synchronized RGB + Depth (32FC1 meters / 16UC1 mm) input using
     message_filters.ApproximateTimeSynchronizer, throttled to max 5 FPS.
-  * Grayscale-first inference (RGB -> mono8 replicated to 3 channels -> YOLO).
-  * Front/outer rim depth sampling + center depression verification.
+  * Grayscale-first YOLO inference (RGB -> mono8 replicated to 3 channels ->
+    new_model.pt).
+  * Parallel deterministic 3D Depth Crater Detector (RANSAC ground plane fit +
+    connected-component depression clustering) whenever depth frames are active,
+    catching smooth-rimmed craters that YOLO misses and deduplicating overlaps.
+  * Front/outer rim depth sampling + slope-invariant depression verification.
   * ROS 2 tf2 transform lookup (base_link -> camera_optical_frame) with
     configurable static mount transform fallback for accurate rover distance
     and 3D (x, y, z) coordinates.
@@ -38,8 +42,10 @@ import tf2_ros
 
 from .distance import (
     CameraIntrinsics,
+    DepthGeometryDetector,
     DistanceEstimator,
     RigidTransform,
+    merge_yolo_and_depth_detections,
     normalize_depth_image,
 )
 
@@ -60,6 +66,7 @@ class DashboardState:
             'camera_info_topic': '',
             'output_topic': '',
             'depth_active': False,
+            'cliff_detected': False,
             'tf_source': 'none',
             'base_frame': 'base_link',
             'model': '',
@@ -207,6 +214,15 @@ class PotholeDetector(Node):
         self.declare_parameter('min_depression_m', 0.03)
         self.declare_parameter('camera_hfov_rad', 1.2217)
 
+        # Parallel 3D Depth Crater Detector parameters
+        self.declare_parameter('enable_depth_geometry_detector', True)
+        self.declare_parameter('depth_hole_min_drop_m', 0.06)
+        self.declare_parameter('depth_hole_min_radius_m', 0.15)
+        self.declare_parameter('depth_hole_max_radius_m', 2.5)
+        self.declare_parameter('depth_hole_min_range_m', 0.5)
+        self.declare_parameter('depth_hole_max_range_m', 5.0)
+        self.declare_parameter('depth_hole_stride', 4)
+
         # TF2 & configurable static fallback transform (base_link -> camera_link)
         self.declare_parameter('base_frame', 'base_link')
         self.declare_parameter('camera_frame', 'camera_link')
@@ -225,6 +241,14 @@ class PotholeDetector(Node):
             min_depth_m=float(self.get_parameter('min_depth_m').value),
             max_depth_m=float(self.get_parameter('max_depth_m').value),
             min_depression_m=float(self.get_parameter('min_depression_m').value),
+        )
+        self.depth_detector = DepthGeometryDetector(
+            min_range_m=float(self.get_parameter('depth_hole_min_range_m').value),
+            max_range_m=float(self.get_parameter('depth_hole_max_range_m').value),
+            min_drop_m=float(self.get_parameter('depth_hole_min_drop_m').value),
+            min_radius_m=float(self.get_parameter('depth_hole_min_radius_m').value),
+            max_radius_m=float(self.get_parameter('depth_hole_max_radius_m').value),
+            stride=int(self.get_parameter('depth_hole_stride').value),
         )
 
         self.tf_buffer = tf2_ros.Buffer()
@@ -269,8 +293,13 @@ class PotholeDetector(Node):
         self.topics_timer = self.create_timer(1.0, self._refresh_topic_list)
         self._start_dashboard()
         self.get_logger().info(
-            'Pothole detector ready. RGB=%s Depth=%s Output=%s'
-            % (self.input_topic, self.depth_topic or '(disabled)', self.output_topic)
+            'Pothole detector ready. RGB=%s Depth=%s Output=%s (3D depth geometry=%s)'
+            % (
+                self.input_topic,
+                self.depth_topic or '(disabled)',
+                self.output_topic,
+                bool(self.get_parameter('enable_depth_geometry_detector').value),
+            )
         )
 
     def _model_path(self):
@@ -342,6 +371,7 @@ class PotholeDetector(Node):
             depth_topic=depth_topic,
             output_topic=output_topic,
             depth_active=False,
+            cliff_detected=False,
             last_error=None,
         )
         self.get_logger().info(
@@ -388,8 +418,6 @@ class PotholeDetector(Node):
         self._last_depth_mono = time.monotonic()
 
     def _rgb_fallback_callback(self, rgb_msg: Image):
-        # If a depth topic is configured and receiving frames recently, let the
-        # ApproximateTimeSynchronizer drive fused RGB+Depth inference instead.
         if self.depth_topic:
             timeout = float(self.get_parameter('depth_timeout_s').value)
             if (time.monotonic() - self._last_depth_mono) <= timeout:
@@ -427,8 +455,6 @@ class PotholeDetector(Node):
             except Exception:
                 continue
 
-        # Fallback to configurable static mount transform:
-        # base_link -> camera_link -> camera_optical_frame
         mount_tf = RigidTransform.from_xyz_rpy(
             float(self.get_parameter('camera_mount_x').value),
             float(self.get_parameter('camera_mount_y').value),
@@ -457,6 +483,7 @@ class PotholeDetector(Node):
 
             depth_array = None
             depth_active = False
+            cliff_detected = False
             base_to_optical = None
             tf_source = 'none'
             intrinsics = self.camera_intrinsics
@@ -480,7 +507,7 @@ class PotholeDetector(Node):
                 source=model_input, conf=confidence, verbose=False
             )
             result = results[0]
-            detections = self._parse_detections(
+            yolo_detections = self._parse_detections(
                 result,
                 gray.shape,
                 depth_array=depth_array,
@@ -488,11 +515,30 @@ class PotholeDetector(Node):
                 base_to_optical=base_to_optical,
                 tf_source=tf_source,
             )
+
+            # Run deterministic 3D Depth Crater Detector in parallel whenever depth is active.
+            if (
+                depth_active
+                and bool(self.get_parameter('enable_depth_geometry_detector').value)
+            ):
+                depth_detections, cliff_detected = self.depth_detector.detect(
+                    depth_array,
+                    gray.shape,
+                    intrinsics=intrinsics,
+                    base_to_optical=base_to_optical,
+                    tf_source=tf_source,
+                )
+                detections = merge_yolo_and_depth_detections(
+                    yolo_detections, depth_detections
+                )
+            else:
+                detections = yolo_detections
+
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             base_frame = str(self.get_parameter('base_frame').value)
             if depth_active:
                 note = (
-                    'RGB+Depth fusion active (%s, frame %s).'
+                    'RGB+Depth fusion + 3D depth geometry active (%s, frame %s).'
                     % (tf_source, base_frame)
                 )
             else:
@@ -506,6 +552,7 @@ class PotholeDetector(Node):
                 'base_frame': base_frame,
                 'depth_active': depth_active,
                 'depth_topic': self.depth_topic if depth_active else '',
+                'cliff_detected': cliff_detected,
                 'tf_source': tf_source,
                 'image': {
                     'width': int(gray.shape[1]),
@@ -520,13 +567,14 @@ class PotholeDetector(Node):
             out.data = json.dumps(payload, separators=(',', ':'))
             self.publisher.publish(out)
 
-            preview = self._make_preview(gray, detections)
+            preview = self._make_preview(gray, detections, cliff_detected=cliff_detected)
             ok, encoded = cv2.imencode('.jpg', preview, [cv2.IMWRITE_JPEG_QUALITY, 82])
             with self.state.lock:
                 self.state.data.update(
                     processed_frames=self.state.data['processed_frames'] + 1,
                     last_inference_ms=round(elapsed_ms, 2),
                     depth_active=depth_active,
+                    cliff_detected=cliff_detected,
                     tf_source=tf_source,
                     detections=detections,
                     last_result=payload,
@@ -574,6 +622,7 @@ class PotholeDetector(Node):
                     if hasattr(names, 'get')
                     else str(class_id)
                 ),
+                'source': 'yolo',
                 'confidence': round(score, 4),
                 'bbox_xyxy_px': bbox,
                 'center_px': [
@@ -595,16 +644,33 @@ class PotholeDetector(Node):
         return detections
 
     @staticmethod
-    def _make_preview(gray, detections):
+    def _make_preview(gray, detections, cliff_detected=False):
         view = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        if cliff_detected:
+            cv2.rectangle(view, (0, 0), (view.shape[1], 30), (30, 30, 210), -1)
+            cv2.putText(
+                view,
+                'CLIFF / TERRAIN EDGE DETECTED AHEAD',
+                (12, 21),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.60,
+                (255, 255, 255),
+                2,
+            )
+
         for detection in detections:
             x1, y1, x2, y2 = map(int, detection['bbox_xyxy_px'])
+            source = detection.get('source', 'yolo')
             ver = detection.get('hole_verification') or {}
             is_dep = ver.get('is_depression')
-            if is_dep is True:
-                color = (60, 230, 140)  # verified depression: green
+
+            if source == 'depth_geometry':
+                # Distinct orange box for 3D depth geometry craters
+                color = (0, 165, 255)
+            elif is_dep is True:
+                color = (60, 230, 140)  # verified YOLO depression: green
             elif is_dep is False:
-                color = (70, 190, 255)  # flat/unverified: amber
+                color = (70, 190, 255)  # flat/unverified YOLO box: amber
             else:
                 color = (40, 220, 120)
 
@@ -619,7 +685,9 @@ class PotholeDetector(Node):
                 label += ' | rov %.2fm' % rov_d
             elif cam_d is not None:
                 label += ' | cam %.2fm' % cam_d
-            if is_dep is True:
+            if source == 'depth_geometry':
+                label += ' [3D]'
+            elif is_dep is True:
                 label += ' [HOLE]'
             elif is_dep is False:
                 label += ' [FLAT]'

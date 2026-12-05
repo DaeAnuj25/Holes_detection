@@ -18,6 +18,13 @@ def generate_launch_description():
         DeclareLaunchArgument('sync_slop_s', default_value='0.15'),
         DeclareLaunchArgument('depth_timeout_s', default_value='1.5'),
         DeclareLaunchArgument('min_depression_m', default_value='0.03'),
+        DeclareLaunchArgument('enable_depth_geometry_detector', default_value='true'),
+        DeclareLaunchArgument('depth_hole_min_drop_m', default_value='0.06'),
+        DeclareLaunchArgument('depth_hole_min_radius_m', default_value='0.15'),
+        DeclareLaunchArgument('depth_hole_max_radius_m', default_value='2.5'),
+        DeclareLaunchArgument('depth_hole_min_range_m', default_value='0.5'),
+        DeclareLaunchArgument('depth_hole_max_range_m', default_value='5.0'),
+        DeclareLaunchArgument('depth_hole_stride', default_value='4'),
         DeclareLaunchArgument('base_frame', default_value='base_link'),
         DeclareLaunchArgument('camera_frame', default_value='camera_link'),
         DeclareLaunchArgument('camera_optical_frame', default_value='camera_optical_frame'),
@@ -51,6 +58,27 @@ def generate_launch_description():
                 ),
                 'min_depression_m': ParameterValue(
                     LaunchConfiguration('min_depression_m'), value_type=float
+                ),
+                'enable_depth_geometry_detector': ParameterValue(
+                    LaunchConfiguration('enable_depth_geometry_detector'), value_type=bool
+                ),
+                'depth_hole_min_drop_m': ParameterValue(
+                    LaunchConfiguration('depth_hole_min_drop_m'), value_type=float
+                ),
+                'depth_hole_min_radius_m': ParameterValue(
+                    LaunchConfiguration('depth_hole_min_radius_m'), value_type=float
+                ),
+                'depth_hole_max_radius_m': ParameterValue(
+                    LaunchConfiguration('depth_hole_max_radius_m'), value_type=float
+                ),
+                'depth_hole_min_range_m': ParameterValue(
+                    LaunchConfiguration('depth_hole_min_range_m'), value_type=float
+                ),
+                'depth_hole_max_range_m': ParameterValue(
+                    LaunchConfiguration('depth_hole_max_range_m'), value_type=float
+                ),
+                'depth_hole_stride': ParameterValue(
+                    LaunchConfiguration('depth_hole_stride'), value_type=int
                 ),
                 'base_frame': LaunchConfiguration('base_frame'),
                 'camera_frame': LaunchConfiguration('camera_frame'),

@@ -291,9 +291,15 @@ def _write_obj_mesh(
     z_grid: np.ndarray,
     cfg: TerrainConfig,
     mtl_name: str = '',
-    include_uv_normals: bool = True,
+    include_uv: bool = True,
+    include_normals: bool = True,
 ) -> None:
-    """Write a regular heightfield grid as an indexed Wavefront OBJ triangle mesh."""
+    """Write a regular heightfield grid as an indexed Wavefront OBJ triangle mesh.
+
+    Vertex normals (vn) are exported by default for both visual and collision
+    meshes because Gazebo Harmonic's DART/ODE mesh loader requires normals
+    matching the vertex count.
+    """
     ny, nx = z_grid.shape
     size_x = cfg.x_max - cfg.x_min
     size_y = cfg.y_max - cfg.y_min
@@ -310,7 +316,7 @@ def _write_obj_mesh(
                 f'v {x_grid[j, i]:.4f} {y_grid[j, i]:.4f} {z_grid[j, i]:.4f}'
             )
 
-    if include_uv_normals:
+    if include_uv:
         # Texture UVs: u along +X, v along +Y (matches flipped PNG top-down row)
         for j in range(ny):
             v = (y_grid[j, 0] - cfg.y_min) / size_y
@@ -318,6 +324,7 @@ def _write_obj_mesh(
                 u = (x_grid[0, i] - cfg.x_min) / size_x
                 lines.append(f'vt {u:.5f} {v:.5f}')
 
+    if include_normals:
         normals = _compute_vertex_normals(x_grid, y_grid, z_grid)
         for j in range(ny):
             for i in range(nx):
@@ -333,13 +340,23 @@ def _write_obj_mesh(
             v10 = row0 + i + 1
             v01 = row1 + i
             v11 = row1 + i + 1
-            if include_uv_normals:
+            if include_uv and include_normals:
                 lines.append(
                     f'f {v00}/{v00}/{v00} {v10}/{v10}/{v10} {v11}/{v11}/{v11}'
                 )
                 lines.append(
                     f'f {v00}/{v00}/{v00} {v11}/{v11}/{v11} {v01}/{v01}/{v01}'
                 )
+            elif include_normals:
+                lines.append(
+                    f'f {v00}//{v00} {v10}//{v10} {v11}//{v11}'
+                )
+                lines.append(
+                    f'f {v00}//{v00} {v11}//{v11} {v01}//{v01}'
+                )
+            elif include_uv:
+                lines.append(f'f {v00}/{v00} {v10}/{v10} {v11}/{v11}')
+                lines.append(f'f {v00}/{v00} {v11}/{v11} {v01}/{v01}')
             else:
                 lines.append(f'f {v00} {v10} {v11}')
                 lines.append(f'f {v00} {v11} {v01}')
@@ -516,7 +533,7 @@ def _write_gazebo_assets(
         '<?xml version="1.0"?>\n'
         '<sdf version="1.9">\n'
         '  <world name="pothole_terrain_world">\n'
-        '    <physics name="1ms" type="ignored">\n'
+        '    <physics name="4ms" type="ignored">\n'
         '      <max_step_size>0.004</max_step_size>\n'
         '      <real_time_factor>1.0</real_time_factor>\n'
         '      <real_time_update_rate>250</real_time_update_rate>\n'
@@ -589,7 +606,7 @@ def generate_world(output_dir: Path, cfg: TerrainConfig) -> dict:
     wave_params = _build_wave_params(rng)
     potholes = _sample_potholes(cfg, rng, wave_params)
 
-    # Visual mesh
+    # Visual mesh (with UVs and vertex normals)
     vx = np.linspace(cfg.x_min, cfg.x_max, cfg.visual_nx)
     vy = np.linspace(cfg.y_min, cfg.y_max, cfg.visual_ny)
     vxg, vyg = np.meshgrid(vx, vy)
@@ -598,10 +615,11 @@ def generate_world(output_dir: Path, cfg: TerrainConfig) -> dict:
         meshes_dir / 'terrain_visual.obj',
         vxg, vyg, vz, cfg,
         mtl_name='terrain.mtl',
-        include_uv_normals=True,
+        include_uv=True,
+        include_normals=True,
     )
 
-    # Collision mesh
+    # Collision mesh (always exports vertex normals matching vertex count for DART/ODE)
     cx = np.linspace(cfg.x_min, cfg.x_max, cfg.collision_nx)
     cy = np.linspace(cfg.y_min, cfg.y_max, cfg.collision_ny)
     cxg, cyg = np.meshgrid(cx, cy)
@@ -610,7 +628,8 @@ def generate_world(output_dir: Path, cfg: TerrainConfig) -> dict:
         meshes_dir / 'terrain_collision.obj',
         cxg, cyg, cz, cfg,
         mtl_name='',
-        include_uv_normals=False,
+        include_uv=False,
+        include_normals=True,
     )
 
     # Procedural UV-aligned albedo texture & DEM preview

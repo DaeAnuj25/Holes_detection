@@ -12,7 +12,7 @@ def generate_launch_description():
         DeclareLaunchArgument('detections_topic', default_value='/pothole/detections'),
         DeclareLaunchArgument('odom_topic', default_value='/odom'),
         DeclareLaunchArgument('cmd_vel_topic', default_value='/cmd_vel'),
-        DeclareLaunchArgument('goal_x', default_value='24.0'),
+        DeclareLaunchArgument('goal_x', default_value='18.0'),
         DeclareLaunchArgument('goal_y', default_value='0.0'),
         DeclareLaunchArgument(
             'waypoints',
@@ -27,6 +27,13 @@ def generate_launch_description():
         DeclareLaunchArgument('lookahead_m', default_value='4.8'),
         DeclareLaunchArgument('min_confidence', default_value='0.25'),
         DeclareLaunchArgument('require_depression_verification', default_value='true'),
+        DeclareLaunchArgument('enable_boundary_protection', default_value='true'),
+        DeclareLaunchArgument('min_x', default_value='-20.0'),
+        DeclareLaunchArgument('max_x', default_value='20.0'),
+        DeclareLaunchArgument('min_y', default_value='-20.0'),
+        DeclareLaunchArgument('max_y', default_value='20.0'),
+        DeclareLaunchArgument('boundary_margin_m', default_value='1.5'),
+        DeclareLaunchArgument('boundary_hard_margin_m', default_value='0.50'),
         Node(
             package='rover_pothole_sim',
             executable='pothole_avoider',
@@ -70,6 +77,27 @@ def generate_launch_description():
                 'require_depression_verification': ParameterValue(
                     LaunchConfiguration('require_depression_verification'),
                     value_type=bool,
+                ),
+                'enable_boundary_protection': ParameterValue(
+                    LaunchConfiguration('enable_boundary_protection'), value_type=bool
+                ),
+                'min_x': ParameterValue(
+                    LaunchConfiguration('min_x'), value_type=float
+                ),
+                'max_x': ParameterValue(
+                    LaunchConfiguration('max_x'), value_type=float
+                ),
+                'min_y': ParameterValue(
+                    LaunchConfiguration('min_y'), value_type=float
+                ),
+                'max_y': ParameterValue(
+                    LaunchConfiguration('max_y'), value_type=float
+                ),
+                'boundary_margin_m': ParameterValue(
+                    LaunchConfiguration('boundary_margin_m'), value_type=float
+                ),
+                'boundary_hard_margin_m': ParameterValue(
+                    LaunchConfiguration('boundary_hard_margin_m'), value_type=float
                 ),
             }],
         ),

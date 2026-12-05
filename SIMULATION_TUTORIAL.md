@@ -111,6 +111,27 @@ Implemented in `pothole_detection/node.py` and `pothole_detection/distance.py`:
    * Both the front rim and hole center 3D points are transformed into `base_link` using the resolved `tf2` (or static mount) rigid transform.
    * `distance_rover_m` reports the planar ground distance $\sqrt{x_{\text{front}}^2 + y_{\text{front}}^2}$ from `base_link` to the pothole's approaching rim, while `position_rover_m` provides the hole center `{x, y, z}` and `estimated_radius_m` estimates its physical radius from angular width.
 
+6. **Parallel Deterministic 3D Depth Crater Detector (`DepthGeometryDetector`)**:
+   * Visual-only YOLO (`new_model.pt`) can occasionally miss smooth-rimmed, low-contrast craters. Whenever `depth_active == true` (and `enable_depth_geometry_detector:=true`, on by default), `pothole_detector` runs a fast deterministic 3D geometric detector in parallel with YOLO:
+     1. Subsamples and back-projects valid depth pixels in `[depth_hole_min_range_m (0.5 m), depth_hole_max_range_m (5.0 m)]` into `base_link` `(X, Y, Z)` via `tf2` (or static mount fallback).
+     2. Fits a robust local ground plane $z = ax + by + c$ using **deterministic RANSAC + least-squares inlier refit**, fully compensating for uphill/downhill/cross-sloped terrain.
+     3. Finds 8-connected clusters dropping below the ground plane by at least `depth_hole_min_drop_m` (default `0.06 m`) with physical radius in `[depth_hole_min_radius_m (0.15 m), depth_hole_max_radius_m (2.5 m)]`.
+     4. Verifies each candidate against its immediate surrounding rim plane (rejecting wide gentle rolling-hill valleys) and projects the opening ray onto the ground plane so oblique grazing angles do not overshoot the true crater position.
+     5. **Merges & deduplicates** against YOLO detections (2D IoU / containment and 3D rover-frame distance). Any remaining craters missed by YOLO are emitted as valid detections with `class_name: "depth_hole"` and `source: "depth_geometry"` (drawn in distinct **orange** on the live dashboard and preview).
+   * In the same pass, `DepthGeometryDetector` monitors the lower-forward ground band for sudden terrain-edge voids (`Inf`) or steep cliff drops (`> 0.45 m`), publishing `"cliff_detected": true` in `/pothole/detections`.
+
+#### Key `pothole_detector` Depth Geometry Parameters
+
+| Parameter | Default | Description |
+|---|---|---|
+| `enable_depth_geometry_detector` | `true` | Enable parallel 3D RANSAC crater detection alongside YOLO |
+| `depth_hole_min_drop_m` | `0.06` | Minimum vertical drop below the local ground plane (m) |
+| `depth_hole_min_radius_m` | `0.15` | Minimum physical crater radius (m; diameter $\ge 0.30\text{ m}$) |
+| `depth_hole_max_radius_m` | `2.5` | Maximum physical crater radius (m) |
+| `depth_hole_min_range_m` | `0.5` | Minimum depth sensing range considered (m) |
+| `depth_hole_max_range_m` | `5.0` | Maximum depth sensing range considered (m) |
+| `depth_hole_stride` | `4` | Depth image subsampling stride for fast 5 FPS CPU operation |
+
 Example `/pothole/detections` JSON message when RGB + Depth fusion is active:
 
 ```json
@@ -120,13 +141,15 @@ Example `/pothole/detections` JSON message when RGB + Depth fusion is active:
   "base_frame": "base_link",
   "depth_active": true,
   "depth_topic": "/camera/depth/image_raw",
+  "cliff_detected": false,
   "tf_source": "tf2",
   "image": {"width": 640, "height": 480, "encoding_used_for_inference": "grayscale replicated to 3 channels"},
   "processing_ms": 29.4,
-  "distance_note": "RGB+Depth fusion active (tf2, frame base_link).",
+  "distance_note": "RGB+Depth fusion + 3D depth geometry active (tf2, frame base_link).",
   "detections": [{
     "class_id": 0,
     "class_name": "pothole",
+    "source": "yolo",
     "confidence": 0.89,
     "bbox_xyxy_px": [240.0, 210.0, 355.0, 290.0],
     "center_px": [297.5, 250.0],
@@ -159,7 +182,7 @@ Implemented in `rover_pothole_sim/rover_pothole_sim/terrain_generator.py`:
 * **Organic, Varied Potholes**: Places a configurable number of potholes (default 22) across small, medium, and large tiers (`radius` 0.24–0.88 m, `depth` 0.09–0.29 m, randomized aspect ratio and orientation). Each pothole's contour is perturbed with 2nd/3rd/4th angular harmonics to create realistic ragged shapes, carved with a steep rim profile $(1 - r^p)^{1.15}$ plus a subtle raised rubble lip outside the edge.
 * **1:1 Synchronized Visual Mesh, Collision Mesh & Albedo Texture**:
   * `models/pothole_terrain/meshes/terrain_visual.obj` (`181 × 121` vertices with UVs and smooth vertex normals)
-  * `models/pothole_terrain/meshes/terrain_collision.obj` (`151 × 101` vertices for fast real-time DART physics)
+  * `models/pothole_terrain/meshes/terrain_collision.obj` (`151 × 101` vertices with matching `vn` vertex normals on every vertex and face for Gazebo Harmonic DART/ODE collision compatibility)
   * `models/pothole_terrain/meshes/terrain_albedo.png` (`1024 × 768` procedural weathered asphalt/gravel texture with high-contrast darkened ragged pothole bowls aligned 1:1 with the 3D depressions so grayscale YOLO sees realistic potholes while the depth sensor measures their exact 3D depth)
   * `models/pothole_terrain/terrain_heightmap.png` (exported DEM reference image)
   * `worlds/pothole_terrain.sdf` (Gazebo Harmonic SDF 1.9 world)
@@ -186,11 +209,22 @@ Implemented in `rover_pothole_sim/rover_pothole_sim/planner.py` and `pothole_avo
      * **Goal alignment cost**: Pulls the rover smoothly back toward the waypoint once clear.
      * **Steering hysteresis cost**: Penalizes abrupt changes from the previous steering heading so the rover commits decisively left or right around a centered pothole instead of oscillating.
 
-3. **Adaptive Speed Modulation & Smooth Commands**:
-   * Cruises at `max_linear_speed` (`0.70 m/s`) on open terrain.
-   * Progressively slows down toward `min_linear_speed` (`0.22 m/s`) when approaching a pothole within `3.5 m` or making tighter turns (`cos(delta)` scaling).
-   * If a sharp evasive heading (`>= 60°`) or close-range avoidance is required, executes a controlled `PIVOT_AVOID` turn before resuming forward travel.
+3. **Adaptive Speed Modulation, Terrain Boundary Guard & Cliff Protection**:
+   * Cruises at `max_linear_speed` (`0.70 m/s`) on open terrain and slows down toward `min_linear_speed` (`0.22 m/s`) when approaching a pothole within `3.5 m`, approaching a terrain boundary, or making tighter turns (`cos(delta)` scaling).
+   * **Map-Bound Safety Limits** (`enable_boundary_protection:=true`, defaulting to `min_x=-20.0`, `max_x=20.0`, `min_y=-20.0`, `max_y=20.0`): Candidate lookahead rays approaching within `boundary_margin_m` (`1.5 m`) of any map edge incur a strong inward-steering cost (`BOUNDARY_AVOID`), and if the rover reaches `boundary_hard_margin_m` (`0.50 m`) facing outward it brakes and pivots back inward (`BOUNDARY_TURN`) or stops (`BOUNDARY_STOP`) so it never drives off the edge of the terrain mesh.
+   * **Depth Cliff / Void Safeguard**: If `/pothole/detections` reports `cliff_detected: true`, the planner immediately halts forward velocity and executes a protective turn away from the drop-off (`CLIFF_AVOID`).
    * Applies linear and angular acceleration slew limits so the 4-wheel rover moves smoothly across slopes and bumps without pitching violently.
+
+#### Key `pothole_avoider` Boundary & Avoidance Parameters
+
+| Parameter | Default | Description |
+|---|---|---|
+| `goal_x`, `goal_y` | `18.0`, `0.0` | Target goal coordinates in `odom` frame (m) |
+| `enable_boundary_protection` | `true` | Enforce map-bound slowdown / inward turning / stop |
+| `min_x`, `max_x` | `-20.0`, `20.0` | Allowed X arena bounds in `odom` frame (m) |
+| `min_y`, `max_y` | `-20.0`, `20.0` | Allowed Y arena bounds in `odom` frame (m) |
+| `boundary_margin_m` | `1.5` | Soft edge buffer where rover slows down and curves inward (m) |
+| `boundary_hard_margin_m` | `0.50` | Hard edge safety margin triggering in-place inward pivot/stop (m) |
 
 ---
 
@@ -323,7 +357,10 @@ ros2 launch pothole_detection pothole_detector.launch.py \
   depth_topic:=/camera/depth/image_raw \
   camera_info_topic:=/camera/camera_info \
   detections_topic:=/pothole/detections \
-  confidence_threshold:=0.25
+  confidence_threshold:=0.25 \
+  enable_depth_geometry_detector:=true \
+  depth_hole_min_drop_m:=0.06 \
+  depth_hole_min_radius_m:=0.15
 ```
 
 Open your browser to the live dashboard:
@@ -345,7 +382,7 @@ ros2 topic echo /pothole/detections
 
 ### Step 6.7 — Start Autonomous Pothole Avoidance Navigation (Terminal 3)
 
-Drive the 4-wheel rover autonomously from `(0, 0)` toward forward goal `(24.0, 0.0)` while steering safely around detected potholes:
+Drive the 4-wheel rover autonomously from `(0, 0)` toward forward goal `(18.0, 0.0)` while steering safely around both YOLO (`pothole`) and 3D depth geometry (`depth_hole`) detections and respecting terrain boundaries:
 
 ```bash
 source /opt/ros/jazzy/setup.bash
@@ -353,11 +390,17 @@ source ~/rover_ws/.venv/bin/activate
 source ~/rover_ws/install/local_setup.bash
 
 ros2 launch rover_pothole_sim autonomous_navigation.launch.py \
-  goal_x:=24.0 \
+  goal_x:=18.0 \
   goal_y:=0.0 \
   max_linear_speed:=0.70 \
-  safety_margin_m:=0.30
+  safety_margin_m:=0.30 \
+  min_x:=-5.0 \
+  max_x:=28.5 \
+  min_y:=-10.5 \
+  max_y:=10.5
 ```
+
+*(Note: `min_x`, `max_x`, `min_y`, `max_y` default to `-20.0` .. `20.0` m; the example above tightens them to match the default `[-6..30, -12..12]` terrain mesh with extra edge margin.)*
 
 Or follow a custom multi-waypoint route across the terrain:
 

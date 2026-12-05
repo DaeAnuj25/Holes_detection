@@ -88,12 +88,76 @@ def test_full_generated_terrain_pothole_field_navigation():
         for p in gt['potholes']
     ]
     reached, pose, min_clear, saw_avoid, slowed = _simulate_rover_through_potholes(
-        potholes, goal=(24.0, 0.0), max_steps=1800
+        potholes, goal=(18.0, 0.0), max_steps=1600
     )
     assert reached is True, f'Did not reach goal; final pose={pose}'
     assert min_clear > 0.0, f'Rover entered a pothole! min_clearance={min_clear:.3f}m'
     assert saw_avoid is True
     assert slowed is True
+
+
+def test_boundary_protection_prevents_driving_off_terrain_edge():
+    cfg = PlannerConfig(
+        waypoints=[(25.0, 0.0)],  # Goal intentionally beyond max_x=10.0
+        min_x=-10.0,
+        max_x=10.0,
+        min_y=-8.0,
+        max_y=8.0,
+        boundary_margin_m=1.5,
+        boundary_hard_margin_m=0.5,
+    )
+    planner = PotholeAvoidancePlanner(cfg)
+    pose = RoverPose(x=6.0, y=0.0, yaw=0.0)
+    dt = 0.05
+    max_x_reached = pose.x
+    saw_boundary_state = False
+
+    for step in range(400):
+        cmd = planner.compute_command(pose, now_s=step * dt, dt_s=dt)
+        if cmd.state in ('BOUNDARY_AVOID', 'BOUNDARY_TURN', 'BOUNDARY_STOP'):
+            saw_boundary_state = True
+        pose = RoverPose(
+            x=pose.x + cmd.linear_x * math.cos(pose.yaw) * dt,
+            y=pose.y + cmd.linear_x * math.sin(pose.yaw) * dt,
+            yaw=wrap_angle(pose.yaw + cmd.angular_z * dt),
+        )
+        max_x_reached = max(max_x_reached, pose.x)
+
+    assert saw_boundary_state is True
+    assert max_x_reached < cfg.max_x - 0.15, f'Rover crossed terrain edge: x={max_x_reached:.2f}'
+
+
+def test_cliff_detection_stops_forward_motion_and_pivots():
+    planner = PotholeAvoidancePlanner(PlannerConfig(waypoints=[(15.0, 0.0)]))
+    pose = RoverPose(x=5.0, y=0.0, yaw=0.0)
+    planner.prev_linear = 0.6
+    planner.update_detections([], pose, now_s=1.0, cliff_detected=True)
+    cmd = planner.compute_command(pose, now_s=1.05, dt_s=0.05)
+    assert cmd.state == 'CLIFF_AVOID'
+    assert cmd.cliff_active is True
+    assert cmd.linear_x < 0.6
+    assert abs(cmd.angular_z) > 0.0
+
+
+def test_depth_geometry_detections_avoided_identically_to_yolo():
+    planner = PotholeAvoidancePlanner(PlannerConfig(waypoints=[(12.0, 0.0)]))
+    pose = RoverPose(x=0.0, y=0.0, yaw=0.0)
+    accepted = planner.update_detections([
+        {
+            'class_id': -1,
+            'class_name': 'depth_hole',
+            'source': 'depth_geometry',
+            'confidence': 0.88,
+            'position_rover_m': {'x': 2.8, 'y': 0.0, 'z': -0.32},
+            'distance_rover_m': 2.25,
+            'estimated_radius_m': 0.55,
+            'hole_verification': {'is_depression': True, 'depression_depth_m': 0.19},
+        }
+    ], pose, now_s=1.0)
+    assert accepted == 1
+    cmd = planner.compute_command(pose, now_s=1.05, dt_s=0.05)
+    assert cmd.state in ('AVOIDING_LEFT', 'AVOIDING_RIGHT')
+    assert abs(cmd.angular_z) > 0.05
 
 
 def test_flat_false_positives_ignored_when_depression_verification_required():

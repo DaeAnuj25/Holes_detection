@@ -35,13 +35,29 @@ def test_terrain_generator_creates_complete_valid_world(tmp_path):
     for path in expected:
         assert path.is_file() and path.stat().st_size > 0, f'Missing or empty: {path}'
 
-    # Validate XML well-formedness of SDF and model.config
+    # Validate XML well-formedness of SDF and model.config, and single <physics> tag
     for xml_file in [
         tmp_path / 'models' / 'pothole_terrain' / 'model.config',
         tmp_path / 'models' / 'pothole_terrain' / 'model.sdf',
         tmp_path / 'worlds' / 'pothole_terrain.sdf',
     ]:
         ET.parse(xml_file)
+
+    world_root = ET.parse(tmp_path / 'worlds' / 'pothole_terrain.sdf').getroot()
+    world_elem = world_root.find('world')
+    assert world_elem is not None
+    assert len(world_elem.findall('physics')) == 1
+
+    # Verify terrain_collision.obj ALWAYS exports vertex normals matching vertex count
+    col_lines = (
+        tmp_path / 'models' / 'pothole_terrain' / 'meshes' / 'terrain_collision.obj'
+    ).read_text().splitlines()
+    v_count = sum(1 for line in col_lines if line.startswith('v '))
+    vn_count = sum(1 for line in col_lines if line.startswith('vn '))
+    f_count = sum(1 for line in col_lines if line.startswith('f '))
+    f_vn_count = sum(1 for line in col_lines if line.startswith('f ') and '//' in line)
+    assert v_count > 0 and v_count == vn_count
+    assert f_count > 0 and f_count == f_vn_count
 
     # Verify spawn zone (0, 0) is free of potholes and potholes vary in size & depth
     gt = json.loads((tmp_path / 'worlds' / 'pothole_ground_truth.json').read_text())
@@ -67,3 +83,13 @@ def test_committed_default_world_and_urdf_xml_valid():
     ]:
         assert xml_path.is_file(), f'Expected file missing: {xml_path}'
         ET.parse(xml_path)
+
+    world_root = ET.parse(pkg_root / 'worlds' / 'pothole_terrain.sdf').getroot()
+    assert len(world_root.find('world').findall('physics')) == 1
+
+    col_lines = (
+        pkg_root / 'models' / 'pothole_terrain' / 'meshes' / 'terrain_collision.obj'
+    ).read_text().splitlines()
+    v_count = sum(1 for line in col_lines if line.startswith('v '))
+    vn_count = sum(1 for line in col_lines if line.startswith('vn '))
+    assert v_count > 0 and v_count == vn_count

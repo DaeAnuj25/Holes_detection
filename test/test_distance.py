@@ -5,8 +5,10 @@ import pytest
 
 from pothole_detection.distance import (
     CameraIntrinsics,
+    DepthGeometryDetector,
     DistanceEstimator,
     RigidTransform,
+    merge_yolo_and_depth_detections,
     normalize_depth_image,
 )
 
@@ -222,3 +224,101 @@ def test_normalize_16uc1_depth():
     assert np.isnan(norm[0, 0])
     assert norm[0, 1] == pytest.approx(1.5)
     assert norm[0, 2] == pytest.approx(2.25)
+
+
+def test_depth_geometry_detects_smooth_crater_on_sloped_terrain():
+    w, h, intr, base_to_opt = _default_rover_camera()
+    slope = 0.14  # ~8 deg uphill slope
+    hole_x, hole_y, hole_r, hole_depth = 2.7, -0.25, 0.55, 0.22
+    depth = _render_synthetic_depth(
+        w, h, intr, base_to_opt,
+        ground_slope_x=slope,
+        ground_z0=-0.14,
+        pothole_center_rover=(hole_x, hole_y),
+        pothole_radius_m=hole_r,
+        pothole_depth_m=hole_depth,
+    )
+
+    detector = DepthGeometryDetector(min_drop_m=0.06, min_radius_m=0.15)
+    dets, cliff = detector.detect(
+        depth, (h, w), intrinsics=intr, base_to_optical=base_to_opt, tf_source='tf2'
+    )
+    assert cliff is False
+    assert len(dets) == 1
+    d = dets[0]
+    assert d['class_name'] == 'depth_hole'
+    assert d['source'] == 'depth_geometry'
+    assert d['hole_verification']['is_depression'] is True
+    assert d['hole_verification']['depression_depth_m'] >= 0.12
+    assert d['position_rover_m']['x'] == pytest.approx(hole_x, abs=0.25)
+    assert d['position_rover_m']['y'] == pytest.approx(hole_y, abs=0.20)
+    assert d['estimated_radius_m'] == pytest.approx(hole_r, abs=0.20)
+    assert d['distance_camera_m'] is not None and d['distance_rover_m'] is not None
+    x1, y1, x2, y2 = d['bbox_xyxy_px']
+    assert 0 <= x1 < x2 < w and 0 <= y1 < y2 < h
+
+
+def test_depth_geometry_ignores_clean_sloped_ground():
+    w, h, intr, base_to_opt = _default_rover_camera()
+    depth = _render_synthetic_depth(
+        w, h, intr, base_to_opt, ground_slope_x=-0.12, ground_z0=-0.14, pothole_center_rover=None
+    )
+    dets, cliff = DepthGeometryDetector().detect(
+        depth, (h, w), intrinsics=intr, base_to_optical=base_to_opt
+    )
+    assert dets == []
+    assert cliff is False
+
+
+def test_depth_geometry_detects_cliff_void_ahead():
+    w, h, intr, base_to_opt = _default_rover_camera()
+    depth = _render_synthetic_depth(w, h, intr, base_to_opt, ground_z0=-0.14)
+    # Simulate terrain mesh ending ahead: lower forward ground turns into Inf void
+    depth[int(h * 0.50):, :] = np.inf
+    _dets, cliff = DepthGeometryDetector().detect(
+        depth, (h, w), intrinsics=intr, base_to_optical=base_to_opt
+    )
+    assert cliff is True
+
+
+def test_merge_yolo_and_depth_deduplicates_and_keeps_missed_craters():
+    yolo = [{
+        'class_id': 0,
+        'class_name': 'pothole',
+        'source': 'yolo',
+        'confidence': 0.85,
+        'bbox_xyxy_px': [100.0, 200.0, 200.0, 280.0],
+        'center_px': [150.0, 240.0],
+        'position_rover_m': {'x': 2.5, 'y': 0.5, 'z': -0.14},
+        'estimated_radius_m': 0.35,
+    }]
+    depth_dets = [
+        {
+            # Overlaps with YOLO box -> should be deduplicated
+            'class_id': -1,
+            'class_name': 'depth_hole',
+            'source': 'depth_geometry',
+            'confidence': 0.88,
+            'bbox_xyxy_px': [110.0, 205.0, 210.0, 285.0],
+            'center_px': [160.0, 245.0],
+            'position_rover_m': {'x': 2.55, 'y': 0.48, 'z': -0.28},
+            'estimated_radius_m': 0.38,
+        },
+        {
+            # Separate smooth crater missed by YOLO -> should be preserved
+            'class_id': -1,
+            'class_name': 'depth_hole',
+            'source': 'depth_geometry',
+            'confidence': 0.91,
+            'bbox_xyxy_px': [380.0, 220.0, 500.0, 320.0],
+            'center_px': [440.0, 270.0],
+            'position_rover_m': {'x': 3.1, 'y': -0.9, 'z': -0.32},
+            'estimated_radius_m': 0.55,
+        },
+    ]
+    merged = merge_yolo_and_depth_detections(yolo, depth_dets)
+    assert len(merged) == 2
+    assert merged[0]['source'] == 'yolo'
+    assert merged[1]['source'] == 'depth_geometry'
+    assert merged[1]['class_name'] == 'depth_hole'
+

@@ -49,6 +49,7 @@ table{width:100%;border-collapse:collapse;font-size:12px}
 th{text-align:left;color:var(--muted);font-weight:600;padding:8px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
 td{padding:9px 6px;border-bottom:1px solid #25344a99;vertical-align:top;white-space:nowrap}
 .badge{background:#203a34;color:var(--green);padding:2px 7px;border-radius:20px;font-size:11px;display:inline-block}
+.badge.depth{background:#3e2912;color:#ffab4c;border:1px solid #6b451c}
 .badge.warn{background:#3a2f1d;color:var(--amber)}
 .badge.muted{background:#1b2638;color:var(--muted)}
 .subval{display:block;font-size:11px;color:var(--muted);margin-top:2px}
@@ -209,8 +210,10 @@ async function refresh(){
       const pos=x.position_rover_m;
       const xyz=pos?`${Number(pos.x).toFixed(2)}, ${Number(pos.y).toFixed(2)}, ${Number(pos.z).toFixed(2)}`:'—';
       const rad=x.estimated_radius_m!=null?('r≈'+Number(x.estimated_radius_m).toFixed(2)+'m'):'';
+      const isGeom=x.source==='depth_geometry';
+      const clsBadge=isGeom?'<span class="badge depth">'+esc(x.class_name)+' · 3D</span>':'<span class="badge">'+esc(x.class_name)+'</span>';
       return '<tr>'+
-        '<td><span class="badge">'+esc(x.class_name)+'</span><span class="subval">'+holeTag+'</span></td>'+
+        '<td>'+clsBadge+'<span class="subval">'+holeTag+'</span></td>'+
         '<td>'+Math.round((x.confidence||0)*100)+'%</td>'+
         '<td>'+fmtM(camD)+'<span class="subval">rov: '+fmtM(rovD)+'</span></td>'+
         '<td>'+xyz+'<span class="subval">'+rad+'</span></td>'+
